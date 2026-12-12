@@ -37,7 +37,8 @@ struct TaskPane: View {
 
     private var footer: some View {
         let all = flow.board.filtered
-        let running = all.filter { $0.stage(flow.now).live && $0.stage(flow.now) != .waiting }.count
+        let running = all.filter { $0.stage(flow.now) == .working }.count
+        let thinking = all.filter { $0.stage(flow.now) == .thinking }.count
         let waiting = all.filter { $0.stage(flow.now) == .waiting }.count
         let done = all.filter { $0.phase == .done }.count
         return HStack(spacing: 8) {
@@ -55,6 +56,7 @@ struct TaskPane: View {
             }
             Spacer(minLength: 0)
             if running > 0 { Text("\(running) 运行中") }
+            if thinking > 0 { Text("\(thinking) 思考中").foregroundStyle(Stage.thinking.color) }
             if waiting > 0 { Text("\(waiting) 待确认").foregroundStyle(Color.amber) }
             if done > 0 { Text("\(done) 已完成") }
         }

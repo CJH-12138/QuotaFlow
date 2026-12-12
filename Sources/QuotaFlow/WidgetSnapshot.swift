@@ -58,7 +58,7 @@ struct WidgetFace: View {
                     Spacer(minLength: 1)
                     VStack(alignment:.trailing, spacing:6) {
                         let recent = (0...300).contains(now.timeIntervalSince(data.date))
-                        Text((recent ? String(data.active) : "—") + " 运行中")
+                        Text((recent ? String(data.active) : "—") + " 进行中")
                         Text((recent ? String(data.pending) : "—") + " 待确认").foregroundStyle(data.pending > 0 ? Color.orange : .secondary)
                     }.font(.caption)
                 }

@@ -28,7 +28,7 @@ struct TurnReport: View {
             }
             if t.plannedSteps > 0 {
                 HStack {
-                    ProgressView(value: Double(t.completedSteps), total: Double(t.plannedSteps)).tint(s.phase.color)
+                    ProgressView(value: Double(t.completedSteps), total: Double(t.plannedSteps)).tint(s.stage(flow.now).color)
                     Text("\(t.completedSteps) / \(t.plannedSteps) 步")
                 }
                 if !t.activeStep.isEmpty && !flow.prefs.privacy && s.phase.live { Text(t.activeStep).lineLimit(2) }

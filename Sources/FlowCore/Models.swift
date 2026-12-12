@@ -120,7 +120,12 @@ package struct Session: Equatable, Identifiable {
     package var effort = ""
     package var start: Date?
     package var updated = Date.distantPast
-    package var phase = Stage.idle
+    // Foreground model activity can overlap background jobs. A completed item
+    // is a point-in-time update, not an open tool execution.
+    package internal(set) var resumeThinkingAt: Date?
+    package var phase = Stage.idle {
+        didSet { resumeThinkingAt = nil }
+    }
     package var turn = Turn()
     var recent = RecentUsage()
     var hours = [Date:[Int:Int]]()
@@ -135,10 +140,12 @@ package struct Session: Equatable, Identifiable {
     package var ended: Bool {
         [.done,.failed,.stopped].contains(phase) || (source == .antigravity && phase == .idle)
     }
+    package internal(set) var executionTitle: String?
     package var action: String { steps.last?.title ?? phase.rawValue }
     package var commands: [Step] { steps.filter { $0.output != nil } }
     package func stage(_ now: Date) -> Stage {
         if phase.live && now.timeIntervalSince(updated) > (phase == .waiting ? 3600 : 600) { return .quiet }
+        if phase == .working, let resumeThinkingAt, now >= resumeThinkingAt { return .thinking }
         return phase
     }
     package func duration(_ now: Date) -> Int {

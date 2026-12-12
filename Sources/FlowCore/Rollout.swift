@@ -27,17 +27,37 @@ final class Rollout {
     private var turn: String?
     private var number = 0
     private var waitID: String?
-    private var runningTools: Set<String> = []
-    private var startedItems: Set<String> = []
-    private var hasBackgroundCommand = false
+    private enum Execution: Int, Comparable {
+        case tool, edit, command
+        static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+        var title: String {
+            switch self {
+            case .command: "正在运行命令"
+            case .edit: "正在修改文件"
+            case .tool: "正在调用工具"
+            }
+        }
+    }
+    private var runningTools = [String: Execution]()
+    private var startedItems = [String: Execution]()
+
+    var currentSession: Session {
+        var current = session
+        let execution = (Array(runningTools.values) + startedItems.values).max()
+        current.executionTitle = execution?.title ?? (hasBackgroundCommand ? "后台命令运行中" : nil)
+        return current
+    }
+    private var backgroundCommands = Set<String>()
+    private var hasBackgroundCommand: Bool { !backgroundCommands.isEmpty }
+    private var foregroundBusy: Bool { !runningTools.isEmpty || !startedItems.isEmpty }
     private var reasoningFinished = false
     private var parallelCalls = false
-    private var executing: Bool { hasBackgroundCommand || !runningTools.isEmpty || !startedItems.isEmpty }
+    private var executing: Bool { hasBackgroundCommand || foregroundBusy }
 
     private func resetExecution() {
         runningTools.removeAll()
         startedItems.removeAll()
-        hasBackgroundCommand = false
+        backgroundCommands.removeAll()
         reasoningFinished = false
         parallelCalls = false
     }
@@ -119,9 +139,10 @@ final class Rollout {
                     waitID = nil
                     session.turn.returned(date, approval: true)
                     step("已收到回复", date)
+                    resumeAfterOutput(date)
                     return true
                 }
-                guard runningTools.remove(id) != nil else { return true }
+                guard runningTools.removeValue(forKey: id) != nil else { return true }
             }
             if runningTools.isEmpty {
                 parallelCalls = false
@@ -146,8 +167,23 @@ final class Rollout {
             }
         }
         session.phase = executing || reasoningFinished ? .working : .thinking
+        if thinking && !foregroundBusy {
+            if reasoningFinished {
+                resumeAfterOutput(date)
+            } else if p.type == "item_started" || p.type == "agent_reasoning" || p.status == "in_progress" {
+                session.resumeThinkingAt = .distantPast
+            }
+        }
         session.updated = date
         return true
+    }
+
+    // Codex can emit only completed reasoning/message records. Stop showing a
+    // transient output as ongoing execution unless an actual job owns the stage.
+    private func resumeAfterOutput(_ date: Date) {
+        if session.phase == .working && !executing {
+            session.resumeThinkingAt = date.addingTimeInterval(0.12)
+        }
     }
 
     private func process(_ type: String, _ p: Object, _ date: Date) {
@@ -238,14 +274,28 @@ final class Rollout {
                 guard session.phase.live, let item = p["item"] as? Object,
                       let kind = item["type"] as? String else { return }
                 if ["CommandExecution","McpToolCall","FileChange","Extension","ImageView","AgentMessage"].contains(kind) {
-                    if kind != "AgentMessage", let id = item["id"] as? String { startedItems.insert(id) }
+                    if kind != "AgentMessage", let id = item["id"] as? String {
+                        startedItems[id] = kind == "CommandExecution" ? .command : (kind == "FileChange" ? .edit : .tool)
+                    }
                     if session.phase != .waiting { session.phase = .working }
                     session.updated = date
                 }
             case "item_completed":
                 if let item = p["item"] as? Object {
-                    if let id = item["id"] as? String { startedItems.remove(id) }
+                    if let id = item["id"] as? String {
+                        startedItems.removeValue(forKey: id)
+                    }
+                    let wasThinking = session.stage(date) == .thinking
+                    var backgroundEnded = false
+                    if item["type"] as? String == "CommandExecution", let id = item["process_id"] as? String {
+                        backgroundEnded = backgroundCommands.remove(id) != nil
+                    }
                     completed(item, date)
+                    if backgroundEnded && !foregroundBusy && session.phase == .working && (wasThinking || !hasBackgroundCommand) {
+                        session.resumeThinkingAt = .distantPast
+                    } else {
+                        resumeAfterOutput(date)
+                    }
                 }
             case "request_user_input", "exec_approval_request", "apply_patch_approval_request":
                 waitID = p["call_id"] as? String
@@ -277,7 +327,11 @@ final class Rollout {
                     reasoningFinished = false
                     session.turn.startTool(at: date)
                     if let id = p["call_id"] as? String {
-                        runningTools.insert(id)
+                        runningTools[id] = switch name {
+                        case "exec", "exec_command": .command
+                        case "apply_patch": .edit
+                        default: .tool
+                        }
                         if runningTools.count > 1 { parallelCalls = true }
                     }
                     let title = switch name {
@@ -296,7 +350,7 @@ final class Rollout {
         }
     }
 
-    // Only the client's standalone status envelope is authoritative. Do not keep session numbers.
+    // Only the client's standalone status envelope is authoritative. Keep only live IDs in this turn.
     private func commandStatus(_ p: Object, _ date: Date) {
         guard session.phase.live, date >= session.updated,
               let parts = p["content"] as? [Object], parts.count == 1,
@@ -306,13 +360,18 @@ final class Rollout {
         let active = value.hasPrefix("running ") && value.dropFirst(8).first?.isNumber == true
         guard active || value == "none" || value.hasPrefix("exited; poll to collect ") else { return }
         let previouslyActive = hasBackgroundCommand
-        hasBackgroundCommand = active
+        backgroundCommands.removeAll()
+        if active {
+            for part in value.dropFirst(8).split(separator: " ") {
+                if part == "|" || part == "exited;" { break }
+                if part.allSatisfy({ $0.isNumber }) { backgroundCommands.insert(String(part)) }
+            }
+        }
         guard session.phase != .waiting else { return }
         if active {
             if !previouslyActive { step("后台命令运行中", date) }
-            session.phase = .working
         } else if previouslyActive && !executing {
-            step("后台命令已结束", date, reasoningFinished ? .working : .thinking)
+            step("后台命令已结束", date, .thinking)
         }
         if active || previouslyActive { session.updated = date }
     }
@@ -387,6 +446,7 @@ final class Rollout {
         lastMessage = value
         session.summary = value
         step("更新了任务进展", date)
+        resumeAfterOutput(date)
     }
 
     private func completed(_ item: Object, _ date: Date) {

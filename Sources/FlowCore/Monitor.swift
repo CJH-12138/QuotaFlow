@@ -51,7 +51,7 @@ package final class Monitor {
         return base.appendingPathComponent("sessions", isDirectory: true)
     }
 
-    package func poll(showOutput: Bool = false, force: Bool = false, partial: ((Snapshot) -> Void)? = nil) -> Snapshot {
+    package func poll(showOutput: Bool = false, force: Bool = false, written: Set<URL> = [], partial: ((Snapshot) -> Void)? = nil) -> Snapshot {
         let now = Date()
         if detailed != showOutput {
             detailed = showOutput
@@ -60,7 +60,8 @@ package final class Monitor {
         }
         var result = Snapshot()
         var changed = false
-        if force || now >= nextDiscovery {
+        let incremental = !force && previous != nil && !written.isEmpty && written.allSatisfy { cursors[$0] != nil }
+        if force || (!incremental && now >= nextDiscovery) {
             nextDiscovery = now.addingTimeInterval(3)
             var dates = [URL: Date]()
             let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
@@ -87,7 +88,7 @@ package final class Monitor {
         }
         let initial = previous == nil
         var nextUpdate = now
-        for path in paths {
+        for path in incremental ? Array(written) : paths {
             let cursor = cursors[path] ?? Cursor(detailed)
             do {
                 if try cursor.read(path, showOutput: detailed) {
@@ -125,7 +126,7 @@ package final class Monitor {
         for key in grouped.keys.sorted() {
             guard let items = grouped[key],
                   let latest = items.max(by: { $0.session.updated < $1.session.updated }) else { continue }
-            var current = latest.session
+            var current = latest.currentSession
             if let title = titles[key] { current.title = title }
             if items.count > 1 {
                 current.days.removeAll()

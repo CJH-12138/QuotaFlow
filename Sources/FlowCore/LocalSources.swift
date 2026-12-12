@@ -25,7 +25,10 @@ package final class LocalSources {
     package func poll(showOutput: Bool = false, force: Bool = false, changed: Set<URL> = [], partial: ((Snapshot) -> Void)? = nil) -> Snapshot {
         let fileWake = !changed.isEmpty
         let discovery = changed.contains { $0.hasDirectoryPath || $0.pathExtension.isEmpty }
-        if force || Date() >= nextScan || (fileWake && !changed.isSubset(of: codex.watchPaths)) {
+        // Let Codex writes through immediately. Periodic discovery runs on the timer,
+        // independently of the frequency of command output.
+        let codexWrite = fileWake && !discovery && changed.isSubset(of: codex.watchPaths)
+        if force || (!codexWrite && (fileWake || Date() >= nextScan)) {
             var extra = Snapshot()
             claude.collect(&extra)
             gravity.collect(&extra)
@@ -40,7 +43,7 @@ package final class LocalSources {
             snapshot.issues.merge(others.issues) { _, value in value }
             return snapshot
         }
-        let base = codex.poll(showOutput: showOutput, force: force || discovery, partial: { partial?(merged($0)) })
+        let base = codex.poll(showOutput: showOutput, force: force || discovery, written: codexWrite ? changed : [], partial: { partial?(merged($0)) })
         return merged(base)
     }
 }

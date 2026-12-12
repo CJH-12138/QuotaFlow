@@ -130,16 +130,9 @@ private struct CompactView: View {
                 StatusOrb(stage: stage, diameter: 24, visible: !movingOrb)
                     .opacity(movingOrb ? 0 : 1)
                 if !minimal {
+                    let showStage = flow.prefs.mode == .live && (stage == .thinking || stage == .working)
+                        && flow.compactText != stage.rawValue
                     ViewThatFits(in: .horizontal) {
-                        if flow.prefs.mode == .live && (stage == .thinking || stage == .working) && flow.compactText != stage.rawValue {
-                            HStack(spacing: 6) {
-                                Text(flow.heading).fontWeight(.semibold)
-                                Text(stage.rawValue).font(.system(size: 11, weight: .semibold)).foregroundStyle(stage.color)
-                                if flow.prefs.showElapsed, let s, s.hasTurnTiming {
-                                    Text(duration(s.duration(flow.now))).font(.system(size: 11, design: .monospaced)).opacity(0.76)
-                                }
-                            }.fixedSize()
-                        }
                         HStack(spacing: 6) {
                             Text(flow.heading).fontWeight(.semibold)
                             if flow.prefs.showElapsed, let s, s.hasTurnTiming, stage != .idle {
@@ -147,6 +140,10 @@ private struct CompactView: View {
                             }
                         }.fixedSize()
                         Text(flow.heading).fontWeight(.semibold).truncationMode(.tail)
+                    }
+                    if showStage {
+                        Text(stage.rawValue).font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(stage.color).fixedSize().layoutPriority(1)
                     }
                     if flow.parallel.contains(where: { $0.id != flow.board.selected }) && flow.compactWidth - flow.notch > 300 {
                         SessionDots()

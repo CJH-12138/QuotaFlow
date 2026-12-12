@@ -180,6 +180,64 @@ final class MonitorTests: XCTestCase {
         directoryEvents.watch([])
     }
 
+    func testCommandTakesPriorityOverExistingSummaryAndClearsOnReturn() throws {
+        try event("agent_message", ["message":"正在核对进度"])
+        try append("response_item", ["type":"function_call","name":"js","call_id":"a"])
+        try append("response_item", ["type":"custom_tool_call","name":"exec","call_id":"b"])
+        let running = try XCTUnwrap(monitor.poll(written:[file]).sessions.first)
+        XCTAssertEqual(running.executionTitle, "正在运行命令")
+        XCTAssertEqual(running.summary, "正在核对进度")
+        try append("response_item", ["type":"custom_tool_call_output","call_id":"b"])
+        XCTAssertEqual(monitor.poll(written:[file]).sessions.first?.executionTitle, "正在调用工具")
+        try append("response_item", ["type":"function_call_output","call_id":"a"])
+        let back = try XCTUnwrap(monitor.poll(written:[file]).sessions.first)
+        XCTAssertNil(back.executionTitle)
+        XCTAssertEqual(back.stage(back.updated), .thinking)
+        try event("item_completed", ["item":["type":"Reasoning"],"completed_at_ms":1797048000000])
+        try append("response_item", ["type":"reasoning"])
+        let output = try XCTUnwrap(monitor.poll(written:[file]).sessions.first)
+        XCTAssertEqual(output.stage(output.updated.addingTimeInterval(0.15)), .thinking)
+    }
+
+    func testForegroundModelResumesBetweenActions() throws {
+        func display(_ seconds: Double = 0) throws -> Stage {
+            let s = try XCTUnwrap(monitor.poll().sessions.first)
+            return s.stage(s.updated.addingTimeInterval(seconds))
+        }
+        XCTAssertEqual(try display(), .thinking)
+        try event("item_completed", ["item":["type":"Reasoning"],"completed_at_ms":1797048000000])
+        try append("response_item", ["type":"reasoning"])
+        XCTAssertEqual(try display(), .working)
+        XCTAssertEqual(try display(2), .thinking)
+        try event("agent_message", ["message":"正在核对"])
+        XCTAssertEqual(try display(2), .thinking)
+        try append("response_item", ["type":"custom_tool_call","name":"exec","call_id":"x"])
+        XCTAssertEqual(try display(30), .working)
+        try append("response_item", ["type":"custom_tool_call_output","call_id":"x"])
+        XCTAssertEqual(try display(), .thinking)
+        try event("request_user_input", ["call_id":"w"])
+        XCTAssertEqual(try display(20), .waiting)
+        try event("task_complete")
+        XCTAssertEqual(try display(20), .done)
+    }
+
+    func testBackgroundCompletionAndForegroundReasoning() throws {
+        try append("response_item",["type":"message","role":"developer",
+            "content":[["type":"input_text","text":"<command_sessions>running 123 456 | exited; poll to collect 789</command_sessions>"]]])
+        try event("item_completed",["item":["type":"CommandExecution","process_id":"123","exit_code":0]])
+        let live = try XCTUnwrap(monitor.poll().sessions.first)
+        XCTAssertEqual(live.stage(live.updated.addingTimeInterval(20)),.working)
+        try event("item_started",["item":["type":"Reasoning"]])
+        let thinking = try XCTUnwrap(monitor.poll().sessions.first)
+        XCTAssertEqual(thinking.stage(thinking.updated),.thinking)
+        try event("item_completed",["item":["type":"CommandExecution","process_id":"456","exit_code":0]])
+        let returned = try XCTUnwrap(monitor.poll().sessions.first)
+        XCTAssertEqual(returned.stage(returned.updated),.thinking)
+        try event("agent_message",["message":"检查进展"])
+        let after = try XCTUnwrap(monitor.poll().sessions.first)
+        XCTAssertEqual(after.stage(after.updated.addingTimeInterval(2)),.thinking)
+    }
+
     func testCommandSessionsSurviveForegroundReturnAndReasoning() throws {
         func command(_ value: String, role: String = "developer") throws {
             try append("response_item",["type":"message","role":role,
