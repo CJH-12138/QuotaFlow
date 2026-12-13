@@ -140,6 +140,7 @@ package struct Session: Equatable, Identifiable {
     package var ended: Bool {
         [.done,.failed,.stopped].contains(phase) || (source == .antigravity && phase == .idle)
     }
+    package internal(set) var backgroundCount = 0
     package internal(set) var executionTitle: String?
     package var action: String { steps.last?.title ?? phase.rawValue }
     package var commands: [Step] { steps.filter { $0.output != nil } }

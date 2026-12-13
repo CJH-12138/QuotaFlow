@@ -44,6 +44,7 @@ final class Rollout {
     var currentSession: Session {
         var current = session
         let execution = (Array(runningTools.values) + startedItems.values).max()
+        current.backgroundCount = backgroundCommands.count
         current.executionTitle = execution?.title ?? (hasBackgroundCommand ? "后台命令运行中" : nil)
         return current
     }
@@ -167,10 +168,11 @@ final class Rollout {
             }
         }
         session.phase = executing || reasoningFinished ? .working : .thinking
-        if thinking && !foregroundBusy {
-            if reasoningFinished {
+        if !foregroundBusy && session.phase == .working {
+            // A detached command can coexist with the next foreground model request.
+            if reasoningFinished && !hasBackgroundCommand {
                 resumeAfterOutput(date)
-            } else if p.type == "item_started" || p.type == "agent_reasoning" || p.status == "in_progress" {
+            } else {
                 session.resumeThinkingAt = .distantPast
             }
         }
@@ -181,7 +183,7 @@ final class Rollout {
     // Codex can emit only completed reasoning/message records. Stop showing a
     // transient output as ongoing execution unless an actual job owns the stage.
     private func resumeAfterOutput(_ date: Date) {
-        if session.phase == .working && !executing {
+        if session.phase == .working && !foregroundBusy {
             session.resumeThinkingAt = date.addingTimeInterval(0.12)
         }
     }
@@ -282,8 +284,9 @@ final class Rollout {
                 }
             case "item_completed":
                 if let item = p["item"] as? Object {
+                    var foregroundEnded = false
                     if let id = item["id"] as? String {
-                        startedItems.removeValue(forKey: id)
+                        foregroundEnded = startedItems.removeValue(forKey: id) != nil
                     }
                     let wasThinking = session.stage(date) == .thinking
                     var backgroundEnded = false
@@ -291,10 +294,12 @@ final class Rollout {
                         backgroundEnded = backgroundCommands.remove(id) != nil
                     }
                     completed(item, date)
-                    if backgroundEnded && !foregroundBusy && session.phase == .working && (wasThinking || !hasBackgroundCommand) {
-                        session.resumeThinkingAt = .distantPast
-                    } else {
-                        resumeAfterOutput(date)
+                    if !foregroundBusy && session.phase == .working {
+                        if foregroundEnded || (backgroundEnded && (wasThinking || !hasBackgroundCommand)) {
+                            session.resumeThinkingAt = .distantPast
+                        } else if !hasBackgroundCommand {
+                            resumeAfterOutput(date)
+                        }
                     }
                 }
             case "request_user_input", "exec_approval_request", "apply_patch_approval_request":

@@ -199,6 +199,29 @@ final class MonitorTests: XCTestCase {
         XCTAssertEqual(output.stage(output.updated.addingTimeInterval(0.15)), .thinking)
     }
 
+    func testLiveBoardDoesNotPulseOnCompletedReasoningOrProgress() throws {
+        var board = SessionBoard()
+        func displayed() throws -> Stage {
+            let session = try XCTUnwrap(monitor.poll(written: [file]).sessions.first)
+            board.refresh([session], now: session.updated, indexing: false)
+            return try XCTUnwrap(board.focused).stage(session.updated)
+        }
+        try event("item_completed", ["item":["type":"Reasoning"],"completed_at_ms":1797048000000])
+        XCTAssertEqual(try displayed(), .thinking)
+        try append("response_item", ["type":"reasoning"])
+        XCTAssertEqual(try displayed(), .thinking)
+        try event("agent_message", ["message":"检查进度"])
+        XCTAssertEqual(try displayed(), .thinking)
+        try append("response_item", ["type":"custom_tool_call","name":"exec","call_id":"cmd"])
+        XCTAssertEqual(try displayed(), .working)
+        try event("item_completed", ["item":["type":"CommandExecution","exit_code":0]])
+        XCTAssertEqual(try displayed(), .working)
+        try append("response_item", ["type":"custom_tool_call_output","call_id":"cmd"])
+        XCTAssertEqual(try displayed(), .thinking)
+        try event("task_complete")
+        XCTAssertEqual(try displayed(), .done)
+    }
+
     func testForegroundModelResumesBetweenActions() throws {
         func display(_ seconds: Double = 0) throws -> Stage {
             let s = try XCTUnwrap(monitor.poll().sessions.first)
@@ -219,6 +242,46 @@ final class MonitorTests: XCTestCase {
         XCTAssertEqual(try display(20), .waiting)
         try event("task_complete")
         XCTAssertEqual(try display(20), .done)
+    }
+
+    func testBackgroundDoesNotMaskForegroundTransitions() throws {
+        func current() throws -> Session { try XCTUnwrap(monitor.poll(written: [file]).sessions.first) }
+        func background() throws {
+            try append("response_item", ["type":"message","role":"developer",
+                "content":[["type":"input_text","text":"<command_sessions>running 123</command_sessions>"]]])
+        }
+        try background()
+        let initial = try current()
+        XCTAssertEqual(initial.stage(initial.updated), .working)
+        try event("item_completed", ["item":["type":"Reasoning"],"completed_at_ms":1797048000000])
+        try append("response_item", ["type":"reasoning"])
+        let model = try current()
+        XCTAssertEqual(model.stage(model.updated), .thinking)
+        XCTAssertEqual(model.stage(model.updated.addingTimeInterval(0.15)), .thinking)
+        XCTAssertEqual(model.backgroundCount, 1)
+        try event("item_started", ["item":["type":"CommandExecution","id":"cmd"]])
+        let item = try current()
+        XCTAssertEqual(item.stage(item.updated), .working)
+        try event("item_completed", ["item":["type":"CommandExecution","id":"cmd","exit_code":0]])
+        let modelAgain = try current()
+        XCTAssertEqual(modelAgain.stage(modelAgain.updated), .thinking)
+        try append("response_item", ["type":"custom_tool_call","name":"exec","call_id":"a"])
+        try append("response_item", ["type":"function_call","name":"js","call_id":"b"])
+        let command = try current()
+        XCTAssertEqual(command.stage(command.updated.addingTimeInterval(10)), .working)
+        XCTAssertEqual(command.executionTitle, "正在运行命令")
+        try append("response_item", ["type":"custom_tool_call_output","call_id":"a"])
+        let remaining = try current()
+        XCTAssertEqual(remaining.stage(remaining.updated), .working)
+        try append("response_item", ["type":"function_call_output","call_id":"b"])
+        try background()
+        let back = try current()
+        XCTAssertEqual(back.stage(back.updated), .thinking)
+        try event("item_completed", ["item":["type":"CommandExecution","process_id":"123","exit_code":0]])
+        let ended = try current()
+        XCTAssertEqual(ended.stage(ended.updated), .thinking)
+        XCTAssertNil(ended.executionTitle)
+        XCTAssertEqual(ended.backgroundCount, 0)
     }
 
     func testBackgroundCompletionAndForegroundReasoning() throws {

@@ -114,7 +114,12 @@ package struct SessionBoard {
         let byID = Dictionary(uniqueKeysWithValues: ranked.map { ($0.id, $0) })
         var parents = [Session]()
         var nested = [String: [Session]]()
-        for session in ranked {
+        for var session in ranked {
+            // The event history records output completion. The live board shows
+            // the foreground owner after that handoff, never a timed execution pulse.
+            if session.phase == .working, session.resumeThinkingAt != nil {
+                session.phase = .thinking
+            }
             var root = session
             var seen = Set([root.id])
             while let parent = root.parent, let next = byID[parent], seen.insert(parent).inserted {

@@ -82,17 +82,25 @@ struct TurnReport: View {
     }
 }
 
-struct SessionDots: View {
+struct ParallelIndicator: View {
     @EnvironmentObject var flow: Flow
+
     var body: some View {
         let others = flow.parallel.filter { $0.id != flow.board.selected }
-        HStack(spacing: 3) {
-            ForEach(others.prefix(3)) { item in
-                let stage = item.stage(flow.now)
-                Circle().fill(stage.color).frame(width:5, height:5)
-                    .accessibilityLabel(item.source.rawValue + " " + stage.rawValue)
+        let commands = flow.focus?.backgroundCount ?? 0
+        if !others.isEmpty || commands > 0 {
+            HStack(spacing: 4) {
+                if commands > 0 {
+                    HStack(spacing: 2) { Image(systemName: "terminal"); Text(String(commands)) }
+                        .help("当前会话有 \(commands) 条后台命令")
+                }
+                if !others.isEmpty {
+                    HStack(spacing: 2) { Image(systemName: "square.stack"); Text(String(others.count)) }
+                        .help("其他进行中的会话\n" + others.map { $0.source.short + " · " + $0.stage(flow.now).rawValue }.joined(separator: "\n"))
+                }
             }
-            if others.count > 3 { Text("+\(others.count - 3)").font(.caption2) }
-        }.fixedSize().help(others.map { $0.source.short + " · " + $0.stage(flow.now).rawValue }.joined(separator:"\n"))
+            .font(.system(size: 10, weight: .medium)).monospacedDigit()
+            .foregroundStyle(Color.ink.opacity(0.76)).fixedSize()
+        }
     }
 }

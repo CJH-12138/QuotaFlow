@@ -46,3 +46,58 @@ package struct LyricClock {
         return time
     }
 }
+
+/// Presentation only. The log reducer, usage counters and task selection never wait for these deadlines.
+package struct ExecutionFeedback: Equatable {
+    private var sessionID: String?
+    private var turn: Date?
+    private var tools = 0
+    private var executing = false
+    private var bridgeUntil: TimeInterval?
+    package private(set) var pulseUntil: TimeInterval?
+    package private(set) var heldTitle: String?
+
+    package init() {}
+
+    package var deadline: TimeInterval? { bridgeUntil ?? pulseUntil }
+
+    package mutating func update(_ session: Session?, stage: Stage, at time: TimeInterval) {
+        guard let session, stage == .working || stage == .thinking else {
+            self = Self()
+            return
+        }
+        let count = session.turn.work.tools
+        let running = stage == .working && session.executionTitle != nil
+        let sameTurn = sessionID == session.id && turn == session.start
+        if !sameTurn {
+            self = Self()
+            sessionID = session.id
+            turn = session.start
+        }
+        if let end = pulseUntil, time >= end { pulseUntil = nil }
+        if let end = bridgeUntil, time >= end {
+            bridgeUntil = nil
+            heldTitle = nil
+        }
+        // A call and its result can arrive in a single file notification.
+        if sameTurn && (count > tools || (running && !executing && bridgeUntil == nil)) {
+            pulseUntil = time + 0.25
+        }
+        if running {
+            bridgeUntil = nil
+            heldTitle = session.executionTitle
+        } else if executing && stage == .thinking && session.source == .codex {
+            // The desktop client writes background ownership just after the foreground result.
+            bridgeUntil = time + 0.05
+        } else if bridgeUntil == nil || stage != .thinking {
+            bridgeUntil = nil
+            heldTitle = nil
+        }
+        tools = count
+        executing = running
+    }
+
+    package func display(_ stage: Stage) -> Stage {
+        stage == .thinking && bridgeUntil != nil ? .working : stage
+    }
+}

@@ -18,6 +18,7 @@ struct IslandView: View {
     private var compactInset: CGFloat { flow.notch == 0 ? 16 : 25 }
 
     var body: some View {
+        let stage = flow.displayStage
         let p = presentation.progress
         let moving = p > 0 && p < 1 && flow.page == .task && flow.focus != nil
         GeometryReader { proxy in
@@ -31,7 +32,7 @@ struct IslandView: View {
                         .accessibilityHidden(!flow.expanded)
                 }
                 if !flow.expanded || p < 1 {
-                    CompactView()
+                    CompactView(stage: stage)
                         .padding(.horizontal, compactInset)
                         .frame(width: p == 0 ? proxy.size.width : flow.compactWidth, height: flow.topHeight)
                         .contentShape(Rectangle())
@@ -55,7 +56,7 @@ struct IslandView: View {
                         let start = CGRect(x: compactInset, y: flow.topHeight / 2 - 12, width: 24, height: 24)
                         let targetVisible = dest.midY > flow.headerHeight + 42 && dest.midY < flow.expandedHeight - 64
                         let orb = IslandMotion.orb(from: start, to: targetVisible ? dest : start, progress: p)
-                        StatusOrb(stage: flow.stage, diameter: orb.width)
+                        StatusOrb(stage: stage, diameter: orb.width)
                             .position(x: orb.midX, y: orb.midY)
                             .opacity(targetVisible ? 1 : 1 - p)
                     }
@@ -63,7 +64,7 @@ struct IslandView: View {
                 }
             }
         }
-        .background { Surface(progress: p) }
+        .background { Surface(progress: p, stage: stage) }
         .clipShape(IslandShape(attached: flow.notch > 0, radius: 17 + (flow.prefs.radius - 17) * p))
         .overlay {
             HStack(spacing: 0) {
@@ -119,15 +120,16 @@ private struct Grip: View {
 }
 
 private struct CompactView: View {
+    let stage: Stage
     @Environment(\.movingOrb) private var movingOrb
     @EnvironmentObject var flow: Flow
     var body: some View {
         let s = flow.focus
-        let stage = flow.stage
         let minimal = flow.prefs.mode == .small && flow.notice == nil
         HStack(spacing: 0) {
             HStack(spacing: 7) {
                 StatusOrb(stage: stage, diameter: 24, visible: !movingOrb)
+                    .id(s?.id)
                     .opacity(movingOrb ? 0 : 1)
                 if !minimal {
                     let showStage = flow.prefs.mode == .live && (stage == .thinking || stage == .working)
@@ -145,8 +147,8 @@ private struct CompactView: View {
                         Text(stage.rawValue).font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(stage.color).fixedSize().layoutPriority(1)
                     }
-                    if flow.parallel.contains(where: { $0.id != flow.board.selected }) && flow.compactWidth - flow.notch > 300 {
-                        SessionDots()
+                    if flow.compactWidth - flow.notch > 300 {
+                        ParallelIndicator()
                     }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)

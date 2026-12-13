@@ -11,7 +11,7 @@ struct SessionCard: View {
     private let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
     private var selected: Bool { session.id == flow.board.selected }
     private var opened: Bool { session.id == flow.board.expanded }
-    private var stage: Stage { session.stage(flow.now) }
+    private var stage: Stage { selected ? flow.displayStage : session.stage(flow.now) }
     private var tint: Color { stage.color }
     private var title: String { flow.title(for: session) }
     private var hidingOrb: Bool { selected && movingOrb }
@@ -176,6 +176,7 @@ struct SessionCard: View {
                                                       startPoint: .leading, endPoint: .trailing))
                             .frame(width: 120, height: 1).padding(.leading, 25)
                     }
+                    .overlay { ExecutionPulse(shape: shape) }
                     .matchedGeometryEffect(id: "highlight", in: highlight)
             }
         }

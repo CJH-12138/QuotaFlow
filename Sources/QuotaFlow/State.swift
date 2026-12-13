@@ -202,22 +202,26 @@ final class Flow: ObservableObject {
         Data(SHA256.hash(data: Data(id.utf8))).base64EncodedString()
     }
 
-    private var stageWake: Task<Void, Never>?
-    private var nextStageChange: Date?
+    @Published private(set) var feedback = ExecutionFeedback()
+    private var feedbackWake: Task<Void, Never>?
 
-    // Redraw on the model handoff deadline without waiting for the next one-second poll.
-    private func scheduleStageChange() {
-        let deadline = board.filtered.compactMap(\.resumeThinkingAt).filter { $0 > now }.min()
-        guard deadline != nextStageChange else { return }
-        stageWake?.cancel()
-        nextStageChange = deadline
-        guard let deadline else { return }
-        stageWake = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) }
+    private func updateFeedback() {
+        var next = feedback
+        next.update(focus, stage: stage, at: CACurrentMediaTime())
+        guard next != feedback else { return }
+        let reschedule = next.deadline != feedback.deadline
+        feedback = next
+        guard reschedule else { return }
+        feedbackWake?.cancel()
+        guard let deadline = next.deadline else { return }
+        feedbackWake = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(max(0, deadline - CACurrentMediaTime()))) }
             catch { return }
-            self?.now = Date()
+            self?.updateFeedback()
         }
     }
+
+    var displayStage: Stage { feedback.display(stage) }
 
     private func updateTasks() {
         ranked = snapshot.ranked(now)
@@ -245,7 +249,7 @@ final class Flow: ObservableObject {
         }
         board.refresh(ranked, now: now, indexing: partial || activeIssue != nil, source: source)
         projects = board.roots.projects(current: board.selected, now: now)
-        scheduleStageChange()
+        updateFeedback()
     }
     var focus: Session? { board.focused }
     var badgeSource: AgentSource { source ?? focus?.source ?? .codex }
@@ -304,17 +308,17 @@ final class Flow: ObservableObject {
         if let notice { return notice }
         if loading || (snapshot.indexing && focus == nil) { return "正在读取" }
         if stage == .idle { return activeIssue == nil ? "待机" : "暂无记录" }
-        guard prefs.mode == .live, let s = focus, stage.live, !prefs.privacy else { return stage.rawValue }
+        guard prefs.mode == .live, let s = focus, stage.live, !prefs.privacy else { return displayStage.rawValue }
         return progressText(s)
     }
     func progressText(_ s: Session) -> String {
         if prefs.privacy { return s.stage(now).rawValue }
         if s.stage(now) == .waiting { return "请在 " + s.source.short + " 中回复" }
         if s.ended { return s.phase == .done ? "任务已完成" : s.phase.rawValue }
+        if s.id == board.selected, displayStage == .working, let title = feedback.heldTitle { return title }
         if s.stage(now) == .working, let title = s.executionTitle { return title }
         if prefs.showSummary, !s.summary.isEmpty { return singleLine(String(s.summary.prefix(120))) }
         if s.stage(now) == .thinking { return Stage.thinking.rawValue }
-        if s.resumeThinkingAt != nil { return "正在生成回复" }
         return s.action
     }
     var width: CGFloat { expanded ? expandedWidth : compactWidth }
@@ -455,6 +459,7 @@ final class Flow: ObservableObject {
     }
 
     private func saveChoice() {
+        updateFeedback()
         handoff?.cancel()
         handoff = nil
         restoreChoice = false
