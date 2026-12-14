@@ -5,357 +5,500 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 
 namespace QuotaFlow
 {
-    class Island : Window
+    partial class Island : Window
     {
-        const string Mint = "#67F2D7", Muted = "#ABB6C8", White = "#F5F7FC";
         static readonly string[] Tools = { "全部", "Codex", "Claude Code", "Antigravity", "DSH" };
         static readonly string[] Pages = { "任务", "额度", "统计" };
-        readonly Forms.NotifyIcon tray = new Forms.NotifyIcon();
-        readonly DispatcherTimer hover = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
-        readonly DispatcherTimer leave = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(380) };
-        readonly Dictionary<string, int> ids = new Dictionary<string, int>();
-        Board board = new Board();
-        string tool = "全部", project, selected, page = "任务";
-        int range = 7, count = 12;
-        bool expanded, pinned, privacy, loaded, menuOpen;
+        readonly Forms.NotifyIcon tray=new Forms.NotifyIcon();
+        readonly DispatcherTimer hover=new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(240) };
+        readonly DispatcherTimer leave=new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(380) };
+        readonly DispatcherTimer handoff=new DispatcherTimer { Interval=TimeSpan.FromSeconds(3) };
+        readonly Dictionary<string,int> ids=new Dictionary<string,int>();
+        readonly HashSet<string> stars=new HashSet<string>();
+        readonly bool persist;
+        Settings cfg;
+        Board board=new Board { Indexing=true };
+        string tool, project, selected, detail, page="任务", statsKey, handoffKey, notice="";
+        DateTime noticeEnd, pulse, lastHover, lastTool, lastPaint, lastAux;
+        bool expanded,pinned,menuOpen,all,dragging,restoring=true,manual;
         ScrollViewer scroll;
+        Session focus;
+        List<Session> scope=new List<Session>(), roots=new List<Session>();
+        Window options, analysis, desktop;
+        public Action Rescan = delegate {};
+        public bool OutputEnabled { get { return cfg.Output && !cfg.Privacy; } }
 
-        public Island()
+        public Island(bool local=false)
         {
-            Title = "余量 · QuotaFlow";
-            WindowStyle = WindowStyle.None;
-            ResizeMode = ResizeMode.NoResize;
-            AllowsTransparency = true;
-            Background = Brushes.Transparent;
-            SizeToContent = SizeToContent.Height;
-            ShowInTaskbar = ShowActivated = false;
-            Topmost = true;
-            FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
-            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
-            hover.Tick += delegate { hover.Stop(); if (IsMouseOver && !expanded) Open(false); };
-            MouseEnter += delegate { leave.Stop(); if (!expanded) hover.Start(); };
-            MouseLeave += delegate { hover.Stop(); leave.Start(); };
-            leave.Tick += delegate
+            persist=local;
+            cfg=local ? Settings.Load() : new Settings();
+            tool=Tools.Contains(cfg.Tool) ? cfg.Tool : "全部";
+            Title="余量 · QuotaFlow";
+            WindowStyle=WindowStyle.None;
+            ResizeMode=ResizeMode.NoResize;
+            AllowsTransparency=true;
+            Background=Brushes.Transparent;
+            SizeToContent=SizeToContent.Height;
+            ShowInTaskbar=ShowActivated=false;
+            Topmost=true;
+            FontFamily=new FontFamily("Segoe UI, Microsoft YaHei UI, Microsoft YaHei");
+            TextOptions.SetTextFormattingMode(this,TextFormattingMode.Ideal);
+            UseLayoutRounding=true;
+            hover.Tick+=delegate
+            {
+                hover.Stop();
+                if (!dragging && !expanded && IsMouseOver && cfg.Hover && Mouse.GetPosition(this).Y<38) Open(false);
+            };
+            MouseMove+=delegate
             {
                 leave.Stop();
-                if (!IsMouseOver && !pinned && !menuOpen) ClosePanel();
+                if (!expanded && !dragging && cfg.Hover && !hover.IsEnabled && Mouse.GetPosition(this).Y<38 &&
+                    DateTime.Now>lastHover) hover.Start();
             };
-
-            PreviewKeyDown += delegate(object sender, KeyEventArgs e)
+            MouseLeave+=delegate { hover.Stop(); leave.Start(); };
+            leave.Tick+=delegate
             {
-                if (e.Key == Key.Escape) ClosePanel();
+                leave.Stop();
+                if (expanded && !IsMouseOver && !pinned && !menuOpen && !dragging) ClosePanel();
             };
-            Closed += delegate { hover.Stop(); leave.Stop(); tray.Dispose(); };
+            handoff.Tick+=delegate
+            {
+                handoff.Stop();
+                if (!cfg.Next || selected!=handoffKey || focus==null || focus.Live) return;
+                var next=Rank(roots.Where(x=>x.Live)).FirstOrDefault();
+                if (next!=null) { Select(next,false); manual=false; Draw(); }
+            };
+            PreviewKeyDown+=delegate(object sender,KeyEventArgs e) { if (e.Key==Key.Escape) ClosePanel(); };
+            Closed+=delegate
+            {
+                leave.Stop(); hover.Stop(); handoff.Stop();
+                if (desktop!=null) desktop.Close();
+                if (analysis!=null) analysis.Close();
+                if (options!=null) options.Close();
+                tray.Visible=false; tray.Dispose();
+            };
+            Loaded+=delegate { Draw(); UpdateDesktop(); };
             Draw();
         }
 
         public void InstallTray()
         {
-            var menu = new Forms.ContextMenuStrip();
-            menu.Items.Add("展开浮岛", null, delegate { Open(true); });
-            menu.Items.Add("用量统计", null, delegate { page = "统计"; Open(true); });
-            menu.Items.Add("切换隐私模式", null, delegate { privacy = !privacy; Draw(); });
-            menu.Items.Add("收起", null, delegate { ClosePanel(); });
-            menu.Items.Add("退出余量", null, delegate { Close(); });
-            tray.ContextMenuStrip = menu;
-            tray.Text = "余量 · QuotaFlow";
-            tray.Icon = System.Drawing.SystemIcons.Information;
-            tray.MouseClick += delegate(object sender, Forms.MouseEventArgs e)
+            var menu=new Forms.ContextMenuStrip();
+            menu.Items.Add("展开浮岛",null,delegate { Open(true); });
+            menu.Items.Add("用量统计",null,delegate { ShowAnalysis(); });
+            var privacy=menu.Items.Add("隐私模式",null,delegate { cfg.Privacy=!cfg.Privacy; Apply(); if (cfg.Output) Rescan(); });
+            menu.Opening+=delegate { privacy.Text=cfg.Privacy ? "关闭隐私模式" : "开启隐私模式"; };
+            menu.Items.Add("设置",null,delegate { ShowSettings(); });
+            menu.Items.Add("收起",null,delegate { ClosePanel(); });
+            menu.Items.Add("退出余量",null,delegate { Close(); });
+            tray.ContextMenuStrip=menu;
+            tray.Text="余量 · QuotaFlow";
+            tray.Icon=System.Drawing.Icon.ExtractAssociatedIcon(Forms.Application.ExecutablePath);
+            tray.MouseClick+=delegate(object sender,Forms.MouseEventArgs e)
             {
-                if (e.Button == Forms.MouseButtons.Left) Open(true);
+                if (e.Button==Forms.MouseButtons.Left) Open(true);
             };
-            tray.Visible = true;
+            tray.Visible=true;
+        }
+
+        void Save()
+        {
+            cfg.Tool=tool;
+            if (!restoring)
+            {
+                cfg.ProjectHash=Settings.Hash(project);
+                cfg.SessionHash=Settings.Hash(selected);
+            }
+            if (persist && !cfg.Save()) Notice("未能保存本地偏好");
+        }
+
+        void Notice(string message) { notice=message; noticeEnd=DateTime.Now.AddSeconds(4); }
+
+        IEnumerable<Session> Rank(IEnumerable<Session> rows)
+        {
+            return rows.OrderByDescending(s=>s.Status=="待确认").ThenByDescending(s=>s.Live)
+                .ThenByDescending(s=>stars.Contains(s.Key)).ThenByDescending(s=>s.Updated);
+        }
+
+        IEnumerable<Session> MainSessions()
+        {
+            var parents=new HashSet<string>(board.Items.Where(s=>s.Parent=="" && s.Id!="").Select(s=>s.Tool+s.Id));
+            return board.Items.Where(s=>s.Parent=="" || !parents.Contains(s.Tool+s.Parent));
+        }
+
+        void Filter()
+        {
+            if (restoring)
+            {
+                if (cfg.ProjectHash!="") project=board.Items.Select(s=>s.Project).Distinct().FirstOrDefault(p=>Settings.Hash(p)==cfg.ProjectHash);
+                if (cfg.SessionHash!="")
+                {
+                    var restored=board.Items.FirstOrDefault(s=>Settings.Hash(s.Key)==cfg.SessionHash);
+                    if (restored!=null) { selected=restored.Key; manual=true; }
+                }
+                if (!board.Indexing) restoring=false;
+                else if (cfg.ProjectHash!="" && project==null)
+                {
+                    roots.Clear(); scope.Clear(); focus=null; return;
+                }
+            }
+            if (!board.Indexing && board.Issues==0 && project!=null && !board.Items.Any(s=>s.Project==project)) project=null;
+            scope=board.Items.Where(s=>(tool=="全部" || tool==s.Tool) && (project==null || s.Project==project)).ToList();
+            roots=Rank(MainSessions().Where(s=>(tool=="全部" || tool==s.Tool) && (project==null || s.Project==project))).ToList();
+            var previous=focus;
+            focus=roots.FirstOrDefault(s=>s.Key==selected);
+            if (focus==null || (!manual && !focus.Live && !handoff.IsEnabled && (previous==null || !previous.Live)))
+                focus=roots.FirstOrDefault();
+            if (focus==null) return;
+            selected=focus.Key;
+            if (previous==null || previous.Key!=selected) return;
+            if (focus.Live && !previous.Live) { handoff.Stop(); noticeEnd=DateTime.MinValue; }
+            if (focus.Status!=previous.Status && previous.Live)
+            {
+                pulse=DateTime.Now;
+                if (cfg.Alerts && (!focus.Live || focus.Status=="待确认")) Notice(focus.Status=="待确认" ? "请在 "+focus.Tool+" 中回复" : "任务"+focus.Status);
+                if (!focus.Live && cfg.Next)
+                {
+                    manual=true; handoffKey=selected;
+                    handoff.Stop(); handoff.Start();
+                }
+            }
         }
 
         public void UpdateBoard(Board value)
         {
-            board = value;
-            if (menuOpen || Mouse.LeftButton == MouseButtonState.Pressed && IsMouseOver) return;
-            loaded = true;
-            if (project != null && !board.Items.Any(s => s.Project == project)) project = null;
-            Draw();
-        }
-
-        public void Open(bool pin) { expanded = true; pinned = pin; Draw(); }
-        void ClosePanel() { expanded = pinned = false; Draw(); }
-
-        static SolidColorBrush Ink(string color)
-        {
-            return new SolidColorBrush((Color)ColorConverter.ConvertFromString(color));
-        }
-
-        static TextBlock Label(string text, string color = White, double size = 13, bool bold = false)
-        {
-            return new TextBlock { Text = text, Foreground = Ink(color), FontSize = size,
-                TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center,
-                FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal, Margin = new Thickness(4, 3, 4, 3) };
-        }
-
-        static Border Box(UIElement child, string color, int radius, int pad)
-        {
-            return new Border { Child = child, Background = Ink(color), CornerRadius = new CornerRadius(radius),
-                Padding = new Thickness(pad), Margin = new Thickness(2) };
-        }
-
-        static void Click(Border box, Action action)
-        {
-            box.Cursor = Cursors.Hand;
-            box.MouseLeftButtonUp += delegate(object sender, MouseButtonEventArgs e)
+            if (cfg.Alerts && !board.Indexing && !value.Indexing)
+                foreach (var t in Tools.Skip(1).Where(t=>tool=="全部" || tool==t))
+                    foreach (var window in value.Quota(t).Where(x=>!x.Expired))
+                    {
+                        var prior=board.Quota(t).FirstOrDefault(x=>x.Minutes==window.Minutes);
+                        if (prior==null || prior.Sample>=window.Sample) continue;
+                        if (window.Used>=90 && prior.Used<90) Notice(t+" "+window.Label+"剩余 "+window.Left);
+                        if (window.Used<90 && prior.Used>=90) Notice(t+" "+window.Label+"已恢复");
+                    }
+            bool same=board.Issues==value.Issues && board.Files==value.Files && board.MissingZstd==value.MissingZstd &&
+                !value.Indexing && !board.Indexing && board.Items.SequenceEqual(value.Items) &&
+                board.Claude.Select(x=>x.Sample).SequenceEqual(value.Claude.Select(x=>x.Sample));
+            board=value;
+            Filter();
+            if (menuOpen || dragging || motionEnd>DateTime.Now || Mouse.LeftButton==MouseButtonState.Pressed && IsMouseOver)
             {
-                e.Handled = true;
-                action();
-            };
-            box.MouseEnter += delegate { box.Opacity = .78; };
-            box.MouseLeave += delegate { box.Opacity = 1; };
-        }
-
-        static Border Chip(string text, bool active, Action action)
-        {
-            var label = Label(text, active ? Mint : White, 13, true);
-            label.TextAlignment = TextAlignment.Center;
-            var box = Box(label, active ? "#244640" : "#2B303C", 16, 4);
-            Click(box, action);
-            return box;
-        }
-
-        static Grid Row(params UIElement[] children)
-        {
-            var grid = new Grid();
-            foreach (var child in children)
-            {
-                Grid.SetColumn(child, grid.ColumnDefinitions.Count);
-                grid.ColumnDefinitions.Add(new ColumnDefinition());
-                grid.Children.Add(child);
+                lastPaint=lastAux=DateTime.MinValue;
+                return;
             }
-            return grid;
-        }
-
-        static DockPanel Pair(UIElement left, UIElement right)
-        {
-            var panel = new DockPanel();
-            DockPanel.SetDock(right, Dock.Right);
-            panel.Children.Add(right);
-            panel.Children.Add(left);
-            return panel;
-        }
-
-        static string Accent(string status)
-        {
-            switch (status)
+            var now=DateTime.Now;
+            if (!same || now.Minute!=lastPaint.Minute || lastPaint.Date!=now.Date || (noticeEnd>lastPaint && noticeEnd<=now) ||
+                (expanded && page=="任务" && roots.Any(s=>s.Live)) || (!expanded && focus!=null && (focus.Live || (now-focus.Updated).TotalSeconds<18)) ||
+                (page=="统计" && (now-lastPaint).TotalSeconds>5)) Draw();
+            if (!same || (now-lastAux).TotalSeconds>=5)
             {
-                case "待确认": return "#FFBC6E";
-                case "思考中": return "#C4ABFF";
-                case "运行中": return Mint;
-                case "已完成": return "#84E6AA";
-                case "失败": return "#FF8496";
-                default: return Muted;
+                lastAux=now;
+                UpdateDesktop(); RefreshAnalysis(); RefreshDiagnostics();
             }
         }
 
-        static string Amount(long n)
+        void ChangeScope(string source,string folder)
         {
-            if (n >= 1000000) return (n / 1000000.0).ToString("0.##") + "M";
-            if (n >= 1000) return (n / 1000.0).ToString("0.#") + "K";
-            return n.ToString();
+            handoff.Stop(); restoring=false;
+            tool=source; project=folder; all=false; detail=statsKey=null;
+            manual=false; scroll=null; selected=null; focus=null; slots.Clear(); order.Clear(); picked=null;
+            Filter(); Save(); Draw(); RefreshAnalysis();
+        }
+
+        void Select(Session s,bool open)
+        {
+            handoff.Stop();
+            manual=true; restoring=false; selected=s.Key; focus=s;
+            detail=open ? s.Key : null; history=false; full=false; detailPage="进展"; follow=true;
+            Save();
+        }
+
+        public void Demonstrate(Board value)
+        {
+            if (persist) return;
+            manual=true; selected="Codex";
+            UpdateBoard(value);
+        }
+
+        public void Tick() { if (!menuOpen && !dragging) Draw(); }
+
+        public void Open(bool pin)
+        {
+            bool change=!expanded;
+            expanded=true; pinned=pin;
+            Draw(change);
+        }
+
+        void ClosePanel()
+        {
+            expanded=pinned=false; hover.Stop();
+            lastHover=DateTime.Now.AddMilliseconds(650);
+            Draw(true);
+        }
+
+        Rect WorkArea()
+        {
+            var screen=Forms.Screen.AllScreens.FirstOrDefault(s=>s.DeviceName==cfg.Screen);
+            if (screen==null) return SystemParameters.WorkArea;
+            var area=screen.WorkingArea;
+            var source=PresentationSource.FromVisual(this);
+            var matrix=source==null ? Matrix.Identity : source.CompositionTarget.TransformFromDevice;
+            return new Rect(matrix.Transform(new Point(area.Left,area.Top)),matrix.Transform(new Point(area.Right,area.Bottom)));
+        }
+
+        static Usage Sum(IEnumerable<Session> rows,DateTime from,DateTime to)
+        {
+            return Usage.Sum(rows.Select(s=>s.Between(from,to)));
         }
 
         string Id(string key)
         {
-            if (!ids.ContainsKey(key)) ids.Add(key, ids.Count + 1);
+            if (!ids.ContainsKey(key)) ids.Add(key,ids.Count+1);
             return ids[key].ToString("00");
         }
 
         string Project(string path)
         {
-            if (path == null) return "全部项目";
-            if (privacy) return "项目 " + Id(path);
-            if (path == "") return "未标注项目";
-            return path.TrimEnd('\\', '/').Split('\\', '/').Last();
+            if (path==null) return "全部项目";
+            if (cfg.Privacy || !cfg.Project) return "项目 "+Id(path);
+            if (path=="") return "未标注项目";
+            var parts=path.TrimEnd('\\','/').Split('\\','/');
+            var name=parts.Last();
+            if (parts.Length>1 && board.Items.Any(s=>s.Project!=path && s.Project.TrimEnd('\\','/').Split('\\','/').Last()==name))
+                name=parts[parts.Length-2]+"/"+name;
+            return Reader.Clean(name,80);
         }
 
         void Projects(Border anchor)
         {
-            var menu = new ContextMenu { PlacementTarget = anchor };
-            foreach (string path in new string[] { null }.Concat(board.Items.Select(s => s.Project).Distinct().OrderBy(p => p)))
+            var menu=Menu(anchor);
+            var sessions=MainSessions().ToList();
+            var projects=sessions.Select(s=>s.Project).Distinct().OrderByDescending(p=>sessions.Any(s=>s.Project==p && s.Live))
+                .ThenBy(p=>Project(p));
+            foreach (var path in new string[] {null}.Concat(projects))
             {
-                var item = new MenuItem { Header = Project(path), IsChecked = project == path };
-                if (!privacy && path != null) item.ToolTip = path;
-                item.Click += delegate { project = path; scroll = null; count = 12; Draw(); };
+                var matches=sessions.Where(s=>path==null || s.Project==path);
+                string title=(path==project ? "✓   " : "     ")+Project(path);
+                var label=Pair(Label(title,path==project ? Mint : TextColor,13,true),
+                    Gap(Label(matches.Count().ToString(),Muted,12),18));
+                label.Width=250;
+                var item=new MenuItem { Header=label, Padding=new Thickness(6,7,6,7) };
+                item.Click+=delegate { ChangeScope(tool,path); };
                 menu.Items.Add(item);
             }
-            menuOpen = true;
-            menu.Closed += delegate { menuOpen = false; leave.Start(); };
-            menu.IsOpen = true;
+            menu.IsOpen=true;
         }
 
-        static Usage Sum(IEnumerable<Session> items, DateTime start, DateTime end)
+        ContextMenu Menu(FrameworkElement anchor)
         {
-            return items.Aggregate(new Usage(), (a, s) => a + s.Between(start, end));
+            menuOpen=true;
+            var menu=new ContextMenu { PlacementTarget=anchor, Placement=System.Windows.Controls.Primitives.PlacementMode.Bottom,
+                Background=Ink(light ? "#F0F6FC" : "#20232A"),Foreground=Ink(TextColor),BorderBrush=Ink(Alpha(TextColor,.25)),MaxHeight=308 };
+            menu.Closed+=delegate { menuOpen=false; leave.Start(); RefreshAnalysis(); };
+            return menu;
         }
 
-        void Draw()
+        Border Sources(bool wide=false)
         {
-            Width = expanded ? 472 : 290;
-            var area = SystemParameters.WorkArea;
-            Left = area.Left + (area.Width - Width) / 2;
-            Top = area.Top;
-            var items = board.Items.Where(s => (tool == "全部" || s.Tool == tool) &&
-                (project == null || project == s.Project)).OrderByDescending(s => s.Status == "待确认")
-                .ThenByDescending(s => s.Status == "运行中" || s.Status == "思考中")
-                .ThenByDescending(s => s.Updated).ToList();
-            var current = items.FirstOrDefault(s => s.Key == selected) ?? items.FirstOrDefault();
-            var body = new StackPanel();
-            var shell = Box(body, "#FC171B24", 22, expanded ? 11 : 7);
-            shell.CornerRadius = new CornerRadius(0, 0, 22, 22);
-            shell.Margin = new Thickness(0);
-            shell.BorderThickness = new Thickness(1);
-            shell.BorderBrush = Ink("#475263");
-            Content = shell;
-            if (!expanded)
+            var width=wide ? 800 : Width;
+            return Strip(Row(Tools.Select(t=>
             {
-                var quota = board.Quota(current == null ? tool : current.Tool).FirstOrDefault();
-                var total = Sum(items, DateTime.Today, DateTime.Today.AddDays(1));
-                string status = current == null ? (loaded ? "暂无会话" : "读取中") : current.Status;
-                body.Children.Add(Pair(Label("●  " + (current == null ? "余量" : current.Tool) + "   " + status,
-                    Accent(status), 13, true), Label(quota == null ? "今日 " + Amount(total.Total) :
-                    quota.Label + "  " + quota.Left, White, 12, true)));
-                Click(shell, delegate { Open(true); });
-                return;
-            }
-
-            var folder = Box(Label(Project(project) + "  ▾", Mint, 15, true), "#171B24", 10, 3);
-            Click(folder, delegate { Projects(folder); });
-            body.Children.Add(Pair(folder, Row(
-                Chip(privacy ? "已隐藏" : "隐私", privacy, delegate { privacy = !privacy; Draw(); }),
-                Chip(pinned ? "已固定" : "固定", pinned, delegate { pinned = !pinned; Draw(); }),
-                Chip("收起", false, ClosePanel))));
-            body.Children.Add(Row(Tools.Select(t => Chip(t == "Claude Code" ? "Claude" : t, t == tool, delegate { tool = t; scroll = null; count = 12; Draw(); })).ToArray()));
-            var list = new StackPanel { Margin = new Thickness(0, 6, 0, 4) };
-            if (page == "额度") Quotas(list);
-            else if (page == "统计") Stats(list, items);
-            else Tasks(list, items);
-            double offset = scroll == null ? 0 : scroll.VerticalOffset;
-            scroll = new ScrollViewer { Content = list, MaxHeight = Math.Min(480, Math.Max(100, area.Height - 190)),
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-            body.Children.Add(scroll);
-            if (board.MissingZstd && (tool == "全部" || tool == "DSH"))
-                body.Children.Add(Label("DSH 需要 zstd.exe，请放在应用同目录。", "#FFBC6E", 12));
-            scroll.ScrollToVerticalOffset(offset);
-            body.Children.Add(Pair(Label(items.Count + " 个会话  ·  " + items.Count(s => s.Status == "待确认") + " 待确认", Muted, 12),
-                Label(board.Issues > 0 ? board.Issues + " 项读取异常" : "本机只读  ·  " + DateTime.Now.ToString("HH:mm:ss"),
-                board.Issues > 0 ? "#FFBC6E" : Muted, 12)));
-            body.Children.Add(Row(Pages.Select(p => Chip(p, p == page, delegate { page = p; scroll = null; Draw(); })).ToArray()));
+                bool on=t==tool;
+                string name=t=="Claude Code" && width<600 ? "Claude" : t;
+                var label=Line(Mark(t,width>=480 ? 18 : 15));
+                if (t=="全部" || width>459 || on)
+                    label.Children.Add(Gap(Label(name,on ? Brand(t) : TextColor,width<480 ? 11 : 12,true),4));
+                if (!wide && width>=600 && page=="任务")
+                    label.Children.Add(Gap(Label(rootsCount(t).ToString(),Muted,10),4));
+                label.HorizontalAlignment=HorizontalAlignment.Center;
+                var fit=new Viewbox { Child=label,StretchDirection=StretchDirection.DownOnly,Margin=new Thickness(3,0,3,0) };
+                var button=Segment(fit,on,t,delegate { ChangeScope(t,project); });
+                button.ToolTip=name+" · "+rootsCount(t)+" 个主会话";
+                return button;
+            }).ToArray()));
         }
 
-        void Tasks(StackPanel list, List<Session> items)
+        int rootsCount(string t)
         {
-            if (items.Count == 0)
+            return MainSessions().Count(s=>(t=="全部" || s.Tool==t) && (project==null || s.Project==project));
+        }
+
+        Border ProjectButton()
+        {
+            var name=Label(Project(project),TextColor,14,true);
+            name.MaxWidth=Math.Max(80,Width-230);
+            var button=Box(Line(MarkFolder(),Gap(name,7,0,7),Glyph("下",9,Muted)),"#00000000",12,2);
+            button.HorizontalAlignment=HorizontalAlignment.Left;
+            Click(button,delegate { Projects(button); },"切换项目");
+            return button;
+        }
+
+        static FrameworkElement MarkFolder() { return Glyph("项目",15,Mint); }
+
+        UIElement Header()
+        {
+            var row=Pair(ProjectButton(),Line(Circle("设置",ShowSettings),
+                Gap(Circle(pinned ? "取消固定" : "固定",delegate { pinned=!pinned; Draw(); },pinned),6,0,6),
+                Circle("收起",ClosePanel)));
+            row.Height=45;
+            return row;
+        }
+
+        UIElement Navigation()
+        {
+            var bar=Row(Pages.Select(p=>
             {
-                list.Children.Add(Label(loaded ? "当前范围没有会话" : "正在读取本机会话…", White, 16, true));
-                list.Children.Add(Label("请检查项目筛选和本机 Codex、Claude Code 的日志目录。", Muted));
-            }
-            foreach (var s in items.Take(count))
+                var label=Line(Glyph(p,15,TextColor),Gap(Label(p,TextColor,13,true),8));
+                label.HorizontalAlignment=HorizontalAlignment.Center;
+                return Segment(label,p==page,p,delegate { page=p; scroll=null; Draw(); },true);
+            }).ToArray());
+            return Gap(Strip(bar,true),0,12,0,12);
+        }
+
+        FrameworkElement Grip(int side)
+        {
+            var line=Box(null,Alpha(TextColor,.42),3,0);
+            line.Width=3.5; line.Height=expanded ? 36 : 14;
+            var hit=Box(line,"#00000000",0,0);
+            hit.Width=13; hit.Height=expanded ? 72 : 37;
+            hit.VerticalAlignment=VerticalAlignment.Center;
+            hit.HorizontalAlignment=side<0 ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+            hit.Margin=new Thickness(cfg.Pill ? 0 : 9,0,cfg.Pill ? 0 : 9,0);
+            hit.Cursor=Cursors.SizeWE; hit.ToolTip="拖动调宽 · 双击恢复默认";
+            hit.MouseEnter+=delegate { line.Background=Ink(TextColor); };
+            hit.MouseLeave+=delegate { line.Background=Ink(Alpha(TextColor,.42)); };
+            hit.MouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs e)
             {
-                bool active = selected == s.Key;
-                var usage = s.Between(DateTime.MinValue, DateTime.MaxValue);
-                var content = new StackPanel();
-                string accent = Accent(s.Status);
-                content.Children.Add(Pair(Label("●  " + s.Tool + "    " + s.Status, accent, 13, true),
-                    Label(s.Updated.ToString("MM/dd  HH:mm"), Muted, 12)));
-                content.Children.Add(Label(Project(s.Project) + "  /  会话 " + Id(s.Key), White, 16, true));
-                content.Children.Add(Pair(Label(Amount(usage.Total) + " Token     缓存命中 " + usage.Hit, Mint),
-                    Label(privacy ? "" : s.Model.Length > 24 ? s.Model.Substring(0, 24) : s.Model, Muted, 12)));
-                if (active)
+                e.Handled=true;
+                if (e.ClickCount==2)
                 {
-                    content.Children.Add(Label("累计输入  " + usage.Input.ToString("N0") + "      输出  " + usage.Output.ToString("N0")));
-                    content.Children.Add(Label("今日  " + s.Between(DateTime.Today, DateTime.Today.AddDays(1)).Total.ToString("N0") +
-                        " Token     累计缓存读取  " + usage.Cached.ToString("N0"), Muted));
+                    if (expanded) cfg.Width=560;
+                    else { cfg.Smart=true; cfg.Compact=550; }
+                    Save(); Draw(); return;
                 }
-                var layout = new DockPanel();
-                var orb = Orb(accent, s.Status);
-                DockPanel.SetDock(orb, Dock.Left);
-                layout.Children.Add(orb);
-                layout.Children.Add(content);
-                var card = Box(layout, active ? "#203139" : "#222732", 17, 10);
-                card.BorderBrush = Ink(active ? accent : "#343C49");
-                card.BorderThickness = new Thickness(1);
-                Click(card, delegate { selected = active ? null : s.Key; Draw(); });
-                list.Children.Add(card);
-            }
-            if (items.Count > count) list.Children.Add(Chip("显示更多会话", false, delegate { count += 12; Draw(); }));
+                dragging=true; CaptureMouse(); hover.Stop();
+            };
+            return hit;
         }
 
-        static Border Orb(string accent, string status)
+        protected override void OnMouseMove(MouseEventArgs e)
         {
-            var color = Ink(accent).Color;
-            var glass = new RadialGradientBrush { GradientOrigin = new Point(.28, .2), RadiusX = .77, RadiusY = .77 };
-            glass.GradientStops.Add(new GradientStop(Colors.White, 0));
-            glass.GradientStops.Add(new GradientStop(color, .14));
-            glass.GradientStops.Add(new GradientStop(Ink("#18243D").Color, .62));
-            glass.GradientStops.Add(new GradientStop(color, 1));
-            var icon = new Grid();
-            string shape = status == "已完成" ? "M 10,21 L 17,28 L 31,13" :
-                status == "待确认" ? "M 16,14 L 16,27 M 24,14 L 24,27" :
-                "M 3,22 L 10,22 L 13,17 L 17,28 L 21,10 L 25,24 L 28,19 L 31,22 L 37,22";
-            icon.Children.Add(new System.Windows.Shapes.Path { Data = Geometry.Parse(shape),
-                Stroke = Brushes.White, StrokeThickness = 2, StrokeLineJoin = PenLineJoin.Round });
-            return new Border { Child = icon, Background = glass, Width = 42, Height = 42,
-                CornerRadius = new CornerRadius(21), BorderBrush = Ink(accent), BorderThickness = new Thickness(1),
-                Margin = new Thickness(2, 0, 10, 0) };
+            base.OnMouseMove(e);
+            if (!dragging) return;
+            var w=Math.Round(Math.Abs(e.GetPosition(this).X-Width/2)*2+(cfg.Pill ? 13 : 31));
+            if (expanded) cfg.Width=Math.Max(420,Math.Min(1000,w));
+            else { cfg.Smart=false; cfg.Compact=Math.Max(280,Math.Min(900,w)); }
+            Draw();
         }
 
-        static Border Bar(double fraction)
+        protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
         {
-            var grid = new Grid { Height = 6, Margin = new Thickness(4, 6, 4, 6), Background = Ink("#394351") };
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(fraction, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1 - fraction, GridUnitType.Star) });
-            grid.Children.Add(new Border { Background = Ink(Mint), CornerRadius = new CornerRadius(3) });
-            return Box(grid, "#222732", 5, 0);
-        }
-
-        void Quotas(StackPanel list)
-        {
-            list.Children.Add(Label("账号剩余额度  ·  不受项目筛选影响", Muted));
-            foreach (var t in Tools.Skip(1).Where(t => tool == "全部" || tool == t))
+            if (dragging)
             {
-                var panel = new StackPanel();
-                panel.Children.Add(Label(t, White, 16, true));
-                var limits = board.Quota(t);
-                if (!limits.Any()) panel.Children.Add(Label("暂无可用快照", Muted));
-                foreach (var q in limits)
+                dragging=false; ReleaseMouseCapture(); Save(); lastHover=DateTime.Now.AddMilliseconds(650);
+                e.Handled=true;
+            }
+            base.OnMouseLeftButtonUp(e);
+        }
+
+        Brush Surface()
+        {
+            if (light) return Gradient(42,"#F8F1F6FF","#E6CFDFEF","#F2E3EEFB");
+            double a=cfg.Appearance=="透明玻璃" && !SystemParameters.HighContrast ? 1-.105*cfg.Clarity : 1;
+            return Gradient(44,Alpha("#34373C",a),Alpha("#16191F",a),Alpha("#191C22",a),Alpha("#2E3138",a));
+        }
+
+        void Draw(bool animate=false)
+        {
+            lastPaint=DateTime.Now;
+            Point? origin=null;
+            double oldDiameter=0, oldWidth=ActualWidth, oldHeight=ActualHeight;
+            if (animate && cfg.Motion && activeOrb!=null && activeOrb.IsLoaded)
+            {
+                oldDiameter=activeOrb.Width;
+                var center=activeOrb.TranslatePoint(new Point(oldDiameter/2,oldDiameter/2),this);
+                origin=new Point(center.X-oldWidth/2,center.Y);
+            }
+            activeOrb=null;
+            light=cfg.Appearance=="浅色" || cfg.Appearance=="跟随系统" && (int)Microsoft.Win32.Registry.GetValue(
+                @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","AppsUseLightTheme",1)!=0;
+            var area=WorkArea();
+            Width=Math.Min(area.Width,expanded ? cfg.Width : CompactWidth());
+            Left=Math.Round(area.Left+(area.Width-Width)/2);
+            Top=area.Top+(cfg.Pill ? 7 : 0);
+            var panel=new Grid();
+            var body=new StackPanel();
+            var shell=Box(body,Plate,cfg.Radius,0);
+            shell.Background=Brushes.Transparent;
+            shell.Margin=new Thickness(cfg.Pill ? 0 : 9,0,cfg.Pill ? 0 : 9,0);
+            shell.Padding=new Thickness(expanded ? 13 : 15,0,expanded ? 13 : 15,0);
+            double radius=expanded ? cfg.Radius : 17;
+            shell.CornerRadius=cfg.Pill ? new CornerRadius(radius) : new CornerRadius(0,0,radius,radius);
+            shell.BorderThickness=new Thickness(1,0,1,1);
+            string edge=focus!=null && focus.Live ? Stage(focus.Status,light) : TextColor;
+            shell.BorderBrush=Brushes.Transparent;
+            var surface=new SurfaceShape {Radius=radius,Pill=cfg.Pill,Fill=Surface(),
+                Rim=Gradient(40,Alpha(TextColor,cfg.Edge),Alpha(edge,cfg.Edge*.32),Alpha(TextColor,cfg.Edge*.64),Alpha(edge,cfg.Edge*.6))};
+            panel.Children.Add(surface);
+            panel.Children.Add(shell);
+            panel.Children.Add(Grip(-1)); panel.Children.Add(Grip(1));
+            if (expanded)
+            {
+                body.Children.Add(Header());
+                body.Children.Add(Gap(Sources(),0,0,0,8));
+                var list=new StackPanel { Margin=new Thickness(1) };
+                if (board.Indexing)
                 {
-                    panel.Children.Add(Pair(Label(q.Label), Label(q.Left, Mint, 16, true)));
-                    if (!q.Expired) panel.Children.Add(Bar((100 - q.Used) / 100));
-                    panel.Children.Add(Label("采样 " + q.Sample.ToString("MM/dd HH:mm") +
-                        (q.Reset == DateTime.MinValue ? "     重置时间未知" : "     重置 " + q.Reset.ToString("MM/dd HH:mm")), Muted, 12));
+                    string caption=board.Files==0 ? "正在读取本机会话" : "正在汇总本机记录    "+board.Read+" / "+board.Files;
+                    list.Children.Add(Gap(Pair(Label(caption,Mint,11,true),Label("后台索引",Muted,11)),6,1,6,5));
+                    list.Children.Add(Gap(Bar((double)board.Read/Math.Max(1,board.Files),Mint,3),6,0,6,10));
                 }
-                list.Children.Add(Box(panel, "#222732", 16, 10));
+                else if (noticeEnd>DateTime.Now) list.Children.Add(Gap(Label(notice,Mint,12,true),6,0,0,8));
+                if (board.Issues>0 && (tool=="全部" || board.HasIssue(tool)))
+                    list.Children.Add(Gap(Link("部分记录未能读取  ·  查看数据源",delegate { ShowSettingsAt("数据源"); },Amber),6,0,0,8));
+                if (board.MissingZstd && (tool=="全部" || tool=="DSH"))
+                    list.Children.Add(Gap(Label("DSH 需要 zstd.exe，请放在应用同目录。",Amber,11),6,0,0,8));
+                if (page=="任务") Tasks(list);
+                else if (page=="额度") Quotas(list);
+                else Statistics(list,false);
+                var offset=scroll==null ? 0 : scroll.VerticalOffset;
+                scroll=new ScrollViewer {Content=list, MaxHeight=Math.Max(110,Math.Min(cfg.Height,area.Height-10)-153),
+                    VerticalScrollBarVisibility=ScrollBarVisibility.Hidden,PanningMode=PanningMode.VerticalOnly };
+                scroll.PreviewMouseWheel+=delegate(object sender,MouseWheelEventArgs e)
+                {
+                    if (history && detail!=null && e.Delta>0) follow=false;
+                };
+                body.Children.Add(scroll);
+                scroll.ScrollToVerticalOffset(offset);
+                body.Children.Add(Navigation());
+                Content=panel;
             }
-        }
-
-        void Stats(StackPanel list, List<Session> items)
-        {
-            list.Children.Add(Row(new[] { 1, 7, 30 }.Select(n => Chip(n == 1 ? "今天" : "近 " + n + " 天",
-                range == n, delegate { range = n; Draw(); })).ToArray()));
-            var end = DateTime.Today.AddDays(1);
-            var start = end.AddDays(-range);
-            var u = Sum(items, start, end);
-            list.Children.Add(Pair(Label(u.Total.ToString("N0") + " Token", White, 20, true), Label("缓存命中 " + u.Hit, Mint)));
-            list.Children.Add(Label("输入 " + u.Input.ToString("N0") + "     输出 " + u.Output.ToString("N0") +
-                "     缓存读取 " + u.Cached.ToString("N0"), Muted));
-            var daily = Enumerable.Range(1, range).Select(i => Sum(items, end.AddDays(-i), end.AddDays(1-i)).Total).ToList();
-            double peak = Math.Max(1, daily.Max());
-            for (int i = 0; i < range; i++)
+            else
             {
-                var value = Label(Amount(daily[i]), White, 12);
-                value.Width = 65;
-                value.TextAlignment = TextAlignment.Right;
-                list.Children.Add(Pair(Pair(Bar(daily[i] / peak), value), Label(end.AddDays(-1-i).ToString("MM/dd"), Muted, 12)));
+                shell.Height=37;
+                body.Children.Add(Compact());
+                Click(shell,delegate { Open(true); },"点击展开并固定 · 拖动左右边缘调宽");
+                var stack=Stack(panel);
+                if (cfg.Badge) stack.Children.Add(Gap(Badge(),0,6));
+                Content=stack;
+            }
+            if (animate && cfg.Motion) Transition(panel,oldWidth,oldHeight,origin,oldDiameter);
+            if (focus!=null && focus.LastTool>lastTool && cfg.Motion)
+            {
+                lastTool=focus.LastTool;
+                if ((DateTime.Now-lastTool).TotalSeconds<2)
+                {
+                    var glow=new System.Windows.Media.Effects.DropShadowEffect {ShadowDepth=0,Color=Ink(Mint).Color,BlurRadius=13};
+                    surface.Effect=glow;
+                    glow.BeginAnimation(System.Windows.Media.Effects.DropShadowEffect.OpacityProperty,
+                        new DoubleAnimation(.95,0,TimeSpan.FromMilliseconds(250)));
+                }
             }
         }
     }

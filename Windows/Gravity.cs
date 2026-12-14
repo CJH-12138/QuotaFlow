@@ -31,7 +31,10 @@ namespace QuotaFlow
             IntPtr db = IntPtr.Zero, stmt = IntPtr.Zero;
             try
             {
-                if (sqlite3_open_v2(Encoding.UTF8.GetBytes(path + "\0"), out db, 1, IntPtr.Zero) != 0 ||
+                bool wal=File.Exists(path+"-wal") && new FileInfo(path+"-wal").Length>0;
+                if (wal && !File.Exists(path+"-shm")) throw new IOException();
+                string uri=new Uri(Path.GetFullPath(path)).AbsoluteUri+(wal ? "?mode=ro" : "?mode=ro&immutable=1");
+                if (sqlite3_open_v2(Encoding.UTF8.GetBytes(uri + "\0"), out db, 1 | 0x40, IntPtr.Zero) != 0 ||
                     sqlite3_prepare_v2(db, Encoding.UTF8.GetBytes(sql + "\0"), -1, out stmt, IntPtr.Zero) != 0)
                     throw new InvalidDataException();
                 int code;
@@ -48,13 +51,20 @@ namespace QuotaFlow
         public static List<Session> Summaries(string path)
         {
             var result = new List<Session>();
+            var columns = new HashSet<string>();
+            Query(path, "PRAGMA table_info(conversation_summaries)", r => columns.Add(Field(r,1)));
+            string optional = (columns.Contains("title") ? ",title" : ",''") +
+                (columns.Contains("parent_conversation_id") ? ",parent_conversation_id" : ",''");
             Query(path, "SELECT conversation_id,workspace_uris,status,killed,not_fully_idle," +
-                "strftime('%s',last_modified_time) FROM conversation_summaries WHERE step_count > 0", row =>
+                "strftime('%s',last_modified_time)" + optional + " FROM conversation_summaries WHERE step_count > 0", row =>
             {
                 Guid id;
                 long seconds;
                 if (!Guid.TryParse(Field(row, 0), out id) || !long.TryParse(Field(row, 5), out seconds)) return;
                 var s = new Session { Key = id.ToString(), Updated = Json.Epoch(seconds), Tool = "Antigravity" };
+                s.Id = id.ToString();
+                s.Title = Reader.Clean(Field(row,6),80);
+                s.Parent = Field(row,7);
                 var status = Field(row, 2).ToUpperInvariant();
                 if (Field(row, 3) == "1" || status.EndsWith("_CANCELLED")) s.State = "已停止";
                 else if (status.EndsWith("_ERROR") || status.EndsWith("_FAILED")) s.State = "失败";
@@ -101,9 +111,18 @@ namespace QuotaFlow
             if (date == DateTime.MinValue || tokens.Number(1) < 0 || tokens.Number(1) != meta.Number(11)) return;
             long input = tokens.Number(2, 0), output = tokens.Number(3, 0), hit = tokens.Number(5);
             if (Math.Max(Math.Max(input, output), hit) > 100000000) return;
-            Usage old;
-            s.Days.TryGetValue(date.Date, out old);
-            s.Days[date.Date] = old + new Usage(input + Math.Max(hit, 0), output, hit);
+            switch (tokens.Number(1))
+            {
+                case 1535: case 1534: case 1533: s.Model = "gemini-4-neon"; break;
+                case 1528: case 1525: s.Model = "gemini-4-hydrogen"; break;
+                case 1530: s.Model = "gemini-4-hydrogen-tiered-high"; break;
+                case 1402: s.Model = "claude-opus-5-5-high"; break;
+                case 1401: s.Model = "claude-opus-5-5-medium"; break;
+                case 1404: s.Model = "claude-sonnet-5-5-medium"; break;
+                default: s.Model = "Antigravity · " + tokens.Number(1); break;
+            }
+            s.Record(date, new Usage(input + Math.Max(hit, 0), output, hit));
+            s.Log(date,"生成完成");
         }
 
         class Fields

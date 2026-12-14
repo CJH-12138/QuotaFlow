@@ -1,39 +1,52 @@
 # 余量 · QuotaFlow for Windows
 
-这是 Windows x64 首版，用 C# 和 WPF 实现。建议使用 Windows 10 或 11，需 .NET Framework 4.8。构建脚本使用系统自带的 .NET Framework 编译器，不需要安装 Visual Studio、.NET SDK 或 NuGet 包。
+Windows x64 客户端使用 C#、WPF 和 .NET Framework 4.8。建议使用 Windows 10 或 11。程序运行在屏幕上沿和系统托盘，默认只读本机日志。
 
-## 构建与运行
+## 启动
 
-从仓库根目录运行以下 PowerShell 命令。构建会覆盖本地同名程序，请先从托盘退出正在运行的版本。
+解压便携包后打开 `QuotaFlow.exe`。如果旧版还在运行，请先右键系统托盘中的余量图标，选择「退出余量」。程序限制同一用户会话内只能运行一个监控实例。
+
+首次打开时优先读取最近的 Codex 额度快照和 Claude 桌面端的额度记录，再从新到旧汇总本地日志。进度条显示已读取的文件数，汇总完成前统计值可能不完整。没有快照时保留可读的用量。在「设置 → 数据源」中查看各工具最近一次更新、记录数和读取问题。
+
+## 浮岛
+
+- 鼠标悬停临时展开，移开收起。单击收起的浮岛可固定展开。右上角依次是设置、图钉和收起。拖动两侧短竖条单独调整收起与展开宽度，双击复位。
+- 在左上角选择项目，点击工具图标筛选任务、额度与统计。项目筛选仅影响本地使用量，订阅余量始终使用该工具的账号快照。
+- 任务概览保留四张主会话卡。单击其他会话选中，点击已选卡片或右侧箭头查看任务进展、子任务、操作记录、用量和耗时。点击正文展开，向上回看时可暂停跟随。「全部记录」保留本轮最近 120 条动作。
+- 右键卡片可设为优先、查看统计、打开客户端或复制用量。若有 Codex 协议处理程序和有效会话编号，支持跳转到对应会话。找不到客户端时尝试定位本地项目。隐私模式下隐藏跳转入口。
+- 选中任务结束后默认保留结算 3 秒，再接续范围内未完成的主会话。待确认优先，同级优先加星会话。手动改选会取消接续。
+- 点击额度周期可切换消耗预测、重置时间和 Codex 周期 API 等值。重置后未写入新快照时显示待更新。收起时，鼠标滚轮可在下方胶囊切换额度、消耗、缓存、速度、风险和自定义指标。胶囊宽度达到 248 点时可同时显示两个周期。
+- 统计支持今天、本周、本月、近 7 / 30 / 90 天、累计和自选日期。点选趋势柱查看当天数据，再点返回。点击统计页右上角展开按钮或选择托盘「用量统计」，进入总览、用量、缓存、额度、任务分析。用量分析包含小时分布和 53 周活动图。
+- 在「设置 → 外观」切换透明玻璃、跟随系统、浅色和深色，调整状态球、动画和高光。在「监控」开启可拖动的桌面面板，点击面板进入统计。托盘支持直接切换隐私模式。
+
+## 数据和隐私
+
+| 来源 | 本机位置与读取方式 |
+| --- | --- |
+| Codex | `%USERPROFILE%\.codex\sessions\**\rollout-*.jsonl`、`session_index.jsonl`。支持 `CODEX_HOME` 本地绝对路径。优先使用 token_usage_record，并按 response_id 去重，旧格式使用 token_count 累计增量。 |
+| Claude Code | `%USERPROFILE%\.claude\projects\**\*.jsonl`、`history.jsonl`。支持 `CLAUDE_CONFIG_DIR` 本地绝对路径。按消息 ID 去重。尝试读取 `%APPDATA%\Claude\plan-usage-history.json` 中的 fh、sd 样本。桌面账号可能与 CLI 不同。 |
+| Antigravity | `%USERPROFILE%\.gemini` 下的 `antigravity` 和 `antigravity-cli`。用 Windows 自带的 winsqlite3 读取 conversation_summaries.db 和 conversations 中的生成步骤元数据。 |
+| DeepSeek DSH | `%USERPROFILE%\.dsh\sessions\**\*.v4.jsonl.zstd`。使用同目录的 [zstd.exe](https://github.com/facebook/zstd/releases)，也可通过 `QUOTAFLOW_ZSTD` 指向可信解压程序的绝对路径。 |
+
+Codex 和 Claude Code 使用文件变更通知和定时检查，按换行增量读取。尚未写完的行等待下次写入，损坏或超过 16 MiB 的行计入读取异常。Antigravity 和 DSH 在文件变化时重新读取对应会话。没有登录和远程查询，不写入客户端日志。
+
+应用只在内存中保留解析出的会话及统计。界面可能显示本地项目、会话标题和助手公开进度，不展示用户提示正文或内部推理。命令输出片段默认关闭，手动允许后最多展示前 600 个字符。自动遮盖可能遗漏敏感内容，分享屏幕前请打开隐私模式。偏好保存在 `%LOCALAPPDATA%\QuotaFlow\preferences.json`，项目和所选会话仅保存摘要。登录启动默认关闭，手动开启时写入当前用户的启动项。
+
+状态和耗时取自客户端写出的事件，普通活动超过 10 分钟、待确认超过 1 小时没有更新会显示「暂无更新」。同编号的非重叠文件段会合并，重叠段、缺失或已归档日志可能影响汇总。API 等值按照仓库内置的模型价格估算，不能作为账单或余额。缺价、数据不足、快照过期或波动较大时不外推。Antigravity 和 DSH 不从本地 Token 反推订阅百分比。
+
+## 从源码构建
+
+从仓库根目录运行 PowerShell。使用 Windows 自带的 .NET Framework 编译器，不需要安装 Visual Studio、.NET SDK 或 NuGet 包。脚本使用仓库的四个 SVG 图标，按原版图标绘制参数生成 Windows 多尺寸图标。
 
 ```powershell
 .\Windows\build.ps1 -Test
-.\dist\Windows\QuotaFlow.exe --demo
+.\dist\Windows\QuotaFlow.exe
 ```
 
-`--demo` 只使用内置的模拟数据。去掉参数启动本机监控。构建产物中只需保留 `QuotaFlow.exe`，DSH 另需可选的解压工具。
+如需与旧构建并存，使用 `-OutputDirectory Windows-Local` 输出到 `dist\Windows-Local`。自行构建时 zstd.exe 需另备。运行 `QuotaFlow.exe --demo` 可仅用内置示例查看界面，不访问本机日志或保存设置。
 
-- 悬停屏幕上沿的胶囊临时展开，移开自动收起。单击胶囊或用「固定」保持展开。单击「收起」恢复胶囊。
-- 顶部按项目和工具筛选。任务优先展示待确认、运行中及思考中的会话。单击卡片可查看累计输入、输出、缓存读取和今日用量。选中的会话决定收起时优先展示哪个工具的额度。
-- 「额度」显示最近的账号快照和可用的重置时间，项目筛选不影响账号额度。重置后显示待更新。没有快照时收起状态显示今日 Token。
-- 「统计」按本地日期显示今天、近 7 天或近 30 天的记录。缓存命中率按有缓存读数的总输入加权。缺少可计算的输入时显示横线。
-- 在托盘右键菜单中打开浮岛、统计、切换隐私或退出。隐私模式隐藏项目名和模型名。偏好仅本次运行有效，重启后需重新开启。
+`-Test` 使用临时日志、模拟 SQLite 数据库、WPF 控件、文件监听以及大文件样本。设置 `QUOTAFLOW_ZSTD` 后同时执行 DSH 压缩往返检查。可设置 `QUOTAFLOW_TEST_PREVIEW` 为现有临时目录以输出模拟界面渲染图。
 
-## 本机数据
+## 平台差异
 
-正常模式在后台首次扫描，之后每次扫描完成约 3 秒后再次检查。没有登录、联网查询、遥测或写入客户端日志的功能。仅展示项目、模型、会话代号、状态和统计，不展示用户提示、推理过程、命令或回复正文。
-
-| 来源 | 位置与处理 |
-| --- | --- |
-| Codex | `%USERPROFILE%\.codex\sessions\**\rollout-*.jsonl`，支持用本机绝对路径 `CODEX_HOME` 覆盖根目录。按 response_id 去重，优先使用 token_usage_record，没有时按 token_count 累计值增量计算。只取 Codex 的额度窗口。 |
-| Claude Code | `%USERPROFILE%\.claude\projects\**\*.jsonl`，支持本机绝对路径 `CLAUDE_CONFIG_DIR`。按每份文件内的消息 ID 去重，缓存读取和写入计入输入。尝试读取 `%APPDATA%\Claude\plan-usage-history.json` 中的 fh、sd 样本。桌面端账号可能与 CLI 不同。 |
-| Antigravity | `%USERPROFILE%\.gemini` 下的 `antigravity` 和 `antigravity-cli`。用系统 winsqlite3 只读查询 conversation_summaries.db 和 conversations 目录中的生成步骤元数据。 |
-| DeepSeek DSH | `%USERPROFILE%\.dsh\sessions\**\*.v4.jsonl.zstd`。请将可信的 [zstd.exe](https://github.com/facebook/zstd/releases) 放在程序同一目录，或设置 `QUOTAFLOW_ZSTD` 为它的绝对路径。应用只在检测到 DSH 目录和解压程序时调用，解压结果通过管道读取。 |
-
-Codex 和 Claude Code 按换行增量读取。未写完的行等待下一次写入，损坏或超过 16 MiB 的行计入读取异常。Antigravity 和 DSH 在文件变化时重新读取对应会话。普通活动超过 10 分钟、待确认超过 1 小时没有事件时显示「暂无更新」。状态只反映可读事件。未记录的本机或其他设备用量不在统计中。
-
-## 测试和边界
-
-`-Test` 使用临时模拟日志、SQLite 数据库及 WPF 控件，不读取真实会话。设置 `QUOTAFLOW_ZSTD` 后还会压缩并重新读取模拟 DSH 文件。测试结束后会清理临时数据。
-
-首版以单个文件或会话库计量，子代理单独展示，跨文件重复或分段记录可能影响总数。大目录首次索引可能需要等待。尚未实现 macOS 版的任务接续、历史动作、成本与额度预测、桌面小组件、主题和偏好持久化。四个客户端的 Windows 实际日志格式、不同缩放和多屏行为仍需实机验证。
+Windows 版用 WPF 的透明窗体、渐变、高光和矢量动画实现浮岛，使用系统托盘、Windows 登录项和独立桌面面板。Windows 字体、玻璃材质、系统菜单、动效与 macOS 的 Liquid Glass 存在差异。没有 macOS WidgetKit 扩展。实际客户端版本的日志兼容性、多显示器和不同缩放比例需按设备确认。

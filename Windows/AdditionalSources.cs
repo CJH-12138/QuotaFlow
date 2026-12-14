@@ -44,14 +44,20 @@ namespace QuotaFlow
                             if (!cache.TryGetValue(path, out entry) || entry.Stamp != stamp)
                             {
                                 Gravity.Steps(path, s);
-                                cache[path] = new Entry { Stamp = stamp, Days = s.Days };
+                                cache[path] = new Entry { Stamp = stamp, Days = s.Days, Item = s };
                             }
-                            else s.Days = entry.Days;
+                            else
+                            {
+                                s.Days = entry.Days;
+                                s.Model = entry.Item.Model;
+                                s.Requests = entry.Item.Requests;
+                                s.Events = entry.Item.Events;
+                            }
                         }
-                        catch (Exception) { board.Issues++; }
+                        catch (Exception) { board.Issue("Antigravity"); }
                     }
                 }
-                catch (Exception) { board.Issues++; }
+                catch (Exception) { board.Issue("Antigravity"); }
             }
 
             var dsh = Path.Combine(home, ".dsh", "sessions");
@@ -77,10 +83,10 @@ namespace QuotaFlow
                                 }
                                 board.Items.Add(entry.Item);
                             }
-                            catch (Exception) { board.Issues++; }
+                            catch (Exception) { board.Issue("DSH"); }
                         }
                     }
-                    catch (Exception) { board.Issues++; }
+                    catch (Exception) { board.Issue("DSH"); }
                 }
             }
             foreach (string file in cache.Keys.Where(k => !seen.Contains(k)).ToList()) cache.Remove(file);
@@ -133,26 +139,32 @@ namespace QuotaFlow
                     case "session":
                         if (row.Number("version") != 4 || row.Text("id") == "") throw new InvalidDataException();
                         header = true;
-                        s.Project = row.Text("cwd");
+                        s.Id = row.Text("id"); s.Project = row.Text("cwd");
                         break;
-                    case "turn/start": case "tool/result": s.State = "思考中"; break;
-                    case "tool/call": s.State = "运行中"; break;
-                    case "request/context": s.Model = data.Text("model"); break;
+                    case "session/title": s.Title = Reader.Clean(data.Text("title"),80); break;
+                    case "turn/start": s.Begin(date); break;
+                    case "step/start": s.RequestStart = date; break;
+                    case "tool/result": s.Log(date, "工具执行结束", "思考中"); break;
+                    case "todo/write":
+                        s.Planned = data.Blocks("todos").Count();
+                        s.Done = data.Blocks("todos").Count(x => x.Text("status") == "completed");
+                        break;
+                    case "tool/call": s.Calls++; s.Log(date,"正在执行工具","运行中"); break;
+                    case "request/context": s.Model = data.Text("model"); s.Capacity = (long)data.Number("contextWindow"); break;
                     case "assistant/message":
                         var u = data.Child("usage");
                         if (u == null) break;
                         long read = (long)u.Number("cacheReadTokens", -1);
                         long count = (long)(u.Number("inputTokens") + u.Number("cacheWriteTokens")) + Math.Max(0, read);
-                        var value = new Usage(count, (long)u.Number("outputTokens"), read);
+                        var value = new Usage(count, (long)u.Number("outputTokens"), read,(long)u.Number("cacheWriteTokens",-1));
                         if (value.Total != u.Number("totalTokens")) throw new InvalidDataException();
-                        Usage old;
-                        s.Days.TryGetValue(date.Date, out old);
-                        s.Days[date.Date] = old + value;
-                        s.State = "运行中";
+                        s.Record(date,value);
+                        s.Context = value.Total;
+                        s.Log(date,"已生成回复","运行中");
                         break;
                     case "turn/end":
                         var reason = data.Child("reason").Text("kind");
-                        s.State = reason == "completed" ? "已完成" : reason == "error" ? "失败" : "已停止";
+                        s.Finish(date, reason == "completed" ? "已完成" : reason == "error" ? "失败" : "已停止");
                         break;
                 }
                 s.Updated = date;
